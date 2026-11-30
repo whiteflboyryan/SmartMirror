@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mirror Prototype</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
+#view{position:fixed;inset:0;width:100%;height:100%;display:block}
+video{display:none}
+#title{position:fixed;top:calc(env(safe-area-inset-top) + 18px);left:0;right:0;text-align:center;font-size:clamp(22px,6vw,44px);font-weight:200;letter-spacing:.35em;text-shadow:0 2px 12px #000}
+#status{position:fixed;bottom:calc(env(safe-area-inset-bottom) + 18px);left:0;right:0;text-align:center;font-size:14px;opacity:.7;text-shadow:0 1px 6px #000}
+#start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#start button{background:none;color:#fff;border:1px solid #fff;border-radius:999px;padding:16px 36px;font-size:18px;letter-spacing:.15em}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="view"></canvas>
+<div id="title">PROTOTYPE</div>
+<div id="status">Tap start</div>
+<div id="start"><button id="go">START</button></div>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById("cam");
+const canvas = document.getElementById("view");
+const ctx = canvas.getContext("2d");
+const status = document.getElementById("status");
+const startScreen = document.getElementById("start");
+
+let detector = null;
+let lastTime = -1;
+let hands = [];
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+}
+
+async function loadDetector() {
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const options = {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 2
+  };
+  try {
+    return await HandLandmarker.createFromOptions(files, options);
+  } catch {
+    options.baseOptions.delegate = "CPU";
+    return await HandLandmarker.createFromOptions(files, options);
+  }
+}
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+function layout() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(canvas.width / vw, canvas.height / vh);
+  return { s, ox: (canvas.width - vw * s) / 2, oy: (canvas.height - vh * s) / 2, vw, vh };
+}
+
+function drawBox(landmarks, label, L) {
+  const xs = landmarks.map(p => L.ox + p.x * L.vw * L.s);
+  const ys = landmarks.map(p => L.oy + p.y * L.vh * L.s);
+  const pad = 20 * (window.devicePixelRatio || 1);
+  const x = Math.min(...xs) - pad, y = Math.min(...ys) - pad;
+  const w = Math.max(...xs) - Math.min(...xs) + pad * 2;
+  const h = Math.max(...ys) - Math.min(...ys) + pad * 2;
+  ctx.lineWidth = 3 * (window.devicePixelRatio || 1);
+  ctx.strokeStyle = "#00e5ff";
+  ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = "#00e5ff";
+  for (let i = 0; i < xs.length; i++) {
+    ctx.beginPath();
+    ctx.arc(xs[i], ys[i], 3 * (window.devicePixelRatio || 1), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return { x, y, label };
+}
+
+function drawLabels(labels) {
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.font = `${16 * dpr}px system-ui, sans-serif`;
+  ctx.fillStyle = "#00e5ff";
+  for (const l of labels) {
+    ctx.fillText(l.label, canvas.width - l.x - ctx.measureText(l.label).width, l.y - 8 * dpr);
+  }
+}
+
+function frame() {
+  if (video.readyState >= 2) {
+    const L = layout();
+    ctx.setTransform(-1, 0, 0, 1, canvas.width, 0);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, L.ox, L.oy, L.vw * L.s, L.vh * L.s);
+
+    if (detector && video.currentTime !== lastTime) {
+      lastTime = video.currentTime;
+      const result = detector.detectForVideo(video, performance.now());
+      hands = result.landmarks.map((lm, i) => ({
+        lm,
+        name: result.handedness[i]?.[0]?.categoryName === "Left" ? "Right hand" : "Left hand"
+      }));
+    }
+
+    const labels = hands.map(h => drawBox(h.lm, h.name, L));
+    drawLabels(labels);
+    status.textContent = hands.length ? `${hands.length} hand${hands.length > 1 ? "s" : ""} detected` : "No hands";
+  }
+  requestAnimationFrame(frame);
+}
+
+document.getElementById("go").addEventListener("click", async () => {
+  startScreen.style.display = "none";
+  status.textContent = "Starting camera…";
+  try {
+    await startCamera();
+    resize();
+    requestAnimationFrame(frame);
+    status.textContent = "Loading hand tracking…";
+    detector = await loadDetector();
+  } catch (e) {
+    status.textContent = "Error: " + e.message;
+  }
+});
+
+addEventListener("resize", resize);
+resize();
+</script>
+</body>
+</html>
